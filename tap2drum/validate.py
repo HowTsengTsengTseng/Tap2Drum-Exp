@@ -1,0 +1,100 @@
+from collections import Counter
+from datetime import datetime, timezone
+
+import numpy as np
+import soundfile as sf
+import yaml
+
+from .common import (Cache, L, MUSIC, QWEN, SR, SPLITS, config, digest, key,
+                     manifest_hashes, read, save_table, table, write)
+from .models import caption_table, checked_codes, roundtrip
+
+
+def check(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def validate(args):
+    root = args.output_root
+    for name in ('READY','SMOKE'):
+        (root/f'{name}.json').unlink(missing_ok=True)
+    cfg = config(args)
+    check(cfg['alignment'],'alignment unresolved')
+    fp = cfg['fingerprints']
+    for stage in ('captions','codec','text'):
+        sha = cfg['pins'][QWEN if stage=='captions' else MUSIC]
+        check(fp[stage]==key(cfg['plan'],stage,sha,cfg['gpu_dependencies']),f'stale {stage}')
+    caches = {s:Cache(root,s,fp[s]) for s in ('nmf','codec','text')}
+    records = table(root,'recordings')
+    rec = {r['recording']:r for r in records}
+    targets = table(root,'targets')
+    lines = caption_table(root,cfg,targets)
+    check(lines==read(root/'text/strings.json'),'text table changed')
+    ts = {t['target']:t for t in targets}
+    check(len(ts)==len(targets)==len({t['recording'] for t in targets}),'duplicate targets')
+    jobs = table(root,'nmf_jobs')
+    hs = {j['h']:j for j in jobs}
+    counts = read(root/'reports/counts.json')
+    seen = set()
+    outputs = {}
+    for split in SPLITS:
+        name = 'train_sources' if split=='train' else split
+        pairs = outputs[name] = table(root,name)
+        ids = {t['target'] for t in targets if t['split']==split}
+        count = counts[split]
+        subset = [r for r in records if r['split']==split]
+        check(len(subset)==count['candidates']==count['pairable']+sum(count['exclusions'].values()),
+              'candidate reconciliation')
+        check(len(ids)==count['codec']>0 and {p['target'] for p in pairs}==ids,'target coverage')
+        check(len({p['h'] for p in pairs})==count['scheduled_h'],'H count')
+        if split=='train':
+            check(Counter(p['target'] for p in pairs if p['self_pair'])==Counter(list(ids))
+                  and {p['target'] for p in pairs if not p['self_pair']}==ids,'training choices')
+        else:
+            check(len(ids)==len(pairs)<=256 and not any(p['self_pair'] for p in pairs),'held-out choices')
+        for p in pairs:
+            t,r,j = ts[p['target']],rec[p['source']],hs[p['h']]
+            check(r['split']==split and r['performance']==t['performance'] and
+                  j['start']==p['start']==t['start'] and j['source']==p['source'] and
+                  p['start'] in r['valid_starts'] and j['end']==p['end']==t['start']+L and
+                  p['self_pair']==(p['source']==t['recording']),'misaligned pair')
+            seen.add(p['h'])
+            if split!='train':
+                p['caption_id'] = t['caption_id']
+    check(seen==set(hs),'orphan H jobs')
+    warnings = 0
+    for j in jobs:
+        h,m = caches['nmf'].get(j['h'])
+        check(h.shape==(3,500) and h.dtype==np.float32 and np.isfinite(h).all()
+              and h.min()>=0 and not m['zero'],'invalid H '+j['h'])
+        warnings += bool(m['warnings'])
+        j['status'] = 'complete'
+    for t in targets:
+        codes,_ = caches['codec'].get(t['codec'])
+        check(codes.dtype==np.int16,'wrong codes dtype')
+        checked_codes(codes[None,None])
+    examples = [t for t in targets if t['split']=='train'][:10]
+    check(len(examples)==10,'need ten codec examples')
+    for t in examples:
+        x,rate = sf.read(root/'reports/reconstructions'/fp['codec']/(t['codec']+'.wav'))
+        check(rate==SR,'roundtrip sample rate')
+        roundtrip(x)
+    for k,line in lines.items():
+        states,m = caches['text'].get(k)
+        check(m['caption']==line and states.shape==(64,768) and states.dtype==np.float32
+              and np.isfinite(states).all() and 0<len(m['mask'])<=64 and all(m['mask']),
+              'invalid text '+k)
+    outputs.update(targets=targets,nmf_jobs=jobs)
+    for name,rows in outputs.items():
+        save_table(root,name,rows)
+    cfg['manifests'] = manifest_hashes(root)
+    write(root/'config.yaml',yaml.safe_dump(cfg))
+    result = dict(manifests=cfg['manifests'],fingerprints=fp,smoke=cfg['smoke'],train_rounds=cfg['train_rounds'],
+                  targets=len(targets),h=len(jobs),texts=len(lines),warnings=warnings,
+                  shapes=dict(h=[3,500],codes=[4,500],text=['L',768]),
+                  reviewed=digest(root/'captions/reviewed.json'),
+                  completed=datetime.now(timezone.utc).isoformat())
+    write(root/'reports/validation.json',result)
+    write(root/('SMOKE.json' if cfg['smoke'] else 'READY.json'),result)
+    print('Validated',len(targets),'targets,',len(jobs),'H entries,',len(lines),'captions')
