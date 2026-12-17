@@ -18,6 +18,24 @@ flowchart TD
 
 Training samples one codebook per example. Coarser codes are visible, the current level uses full, random or contiguous masking (35%, 45%, 20%), and finer levels are excluded. Loss is FP32 masked cross-entropy averaged per example. Only H enters the rhythm CNN. The model drops that branch for 10% of training examples. Generation starts with empty codes and confirms high-confidence samples over 56 passes, eight per level for levels 0–4 and four for levels 5–8. No target tokens are needed for generation.
 
+## One-command run from raw E-GMD
+
+Use Bash, uv, an NVIDIA GPU with BF16 support and internet access for dependencies and weights. Run from the repository root. The optional argument points to the extracted directory containing the metadata CSV, MIDI files and WAVs.
+
+```bash
+bash scripts/run_all.sh /path/to/e-gmd-v1.0.0
+```
+
+With no argument the default is `data/e-gmd-v1.0.0`. The launcher syncs the GPU environment, verifies or downloads TRIA DAC, builds the inventory and plan, overlaps CPU NMF with sequential Qwen, DAC and T5 stages, validates the cache, then starts training. Linux logs go to `data/processed/egmd_peak10_v1/pipeline.log`. Set `HF_HOME` to a large disk if needed. Hugging Face credentials can be supplied via `HF_TOKEN` or the project's `.env`.
+
+**Automatic selection changes the review procedure.** An existing `configs/egmd_kits.csv` takes priority. Otherwise the launcher chooses 16 complete kits by spectral diversity across three common training references and saves `auto_kits.csv` under the processed root. It retains cleaned captions that fit all applicable T5 templates, prefers an existing approved standard and otherwise uses the first eligible description per kit. Automatic choices are recorded in `reports/review.json` and do not set human approval flags. Empty pools stop the run. Use `MANUAL=1` for the original listening and caption review steps, which pause for input. Keep different experiments in separate `PROCESSED_ROOT` and `RUN_DIR` directories.
+
+Run the same command again after interruption. Completed preprocessing with `READY.json` is checked and reused. Otherwise the stages resume from individual caches. Training resumes from the latest step checkpoint. `pipeline.yaml` under the processed root records the resolved paths. For standalone validation pass that file to `--config`. The launcher allows 48 training hours per invocation by default, subject to the trainer's cumulative budget. On quota-limited machines set `SESSION_HOURS` to remaining training time after allowing for preprocessing. Rerun after quota reset. Use `ADTOF_PATH` for a local ONNX transcriber or the default CE selection mode applies.
+
+```bash
+WORKERS=8 DAC_BATCH=4 MICRO_BATCH=12 SESSION_HOURS=20 bash scripts/run_all.sh
+```
+
 ## Repository layout
 
 | Path | Purpose |

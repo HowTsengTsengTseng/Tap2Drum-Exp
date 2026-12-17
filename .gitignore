@@ -8,3 +8,4 @@ runs/
 checkpoints/
 .pytest_cache/
 outputs/
+pretrained/dac_44.1kHz_7.7kbps.pt

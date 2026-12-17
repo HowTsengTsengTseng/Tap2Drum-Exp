@@ -283,6 +283,29 @@ def signature(folder,cfg):
                 'reviewed.json','kit_caption_pool.json','standard_descriptions.json','candidates.json')})
 
 
+def select_automatic(pool,standard,targets,tokenizer):
+    """Reject descriptions that overflow any training template. Preserve manual standards."""
+    genres = defaultdict(set)
+    for t in targets:
+        if t['split']=='train':
+            genres[t['kit_name']].add(t['genre'])
+    rejected = {}
+    for kit,descriptions in pool.items():
+        eligible = []
+        for desc in descriptions:
+            lines = {line for genre in genres[kit] for line in strings(kit,genre,desc)}
+            ids = tokenizer(sorted(lines),truncation=False,verbose=False)['input_ids'] if lines else []
+            if ids and max(map(len,ids))<=64:
+                eligible.append(desc)
+        rejected[kit] = len(descriptions)-len(eligible)
+        if kit in standard and standard[kit] not in eligible:
+            raise ValueError(f'Manual standard for {kit} exceeds T5 limit. Review it before continuing.')
+        pool[kit] = eligible
+        if eligible:
+            standard.setdefault(kit,eligible[0])
+    return rejected
+
+
 def captions(args,cfg,targets,sha):
     root = args.output_root
     folder = root/'captions'
@@ -303,15 +326,30 @@ def captions(args,cfg,targets,sha):
         return
     entries = review(folder,cleaned,cfg)
     pool,standard,provenance = pools(entries,kits,n)
+    automatic = getattr(args,'auto_select',False)
+    rejected = {}
+    if automatic:
+        from huggingface_hub import model_info
+        from transformers import AutoTokenizer
+        from .common import T5
+        if T5 not in cfg['pins']:
+            cfg['pins'][T5] = model_info(T5).sha
+        tokenizer = AutoTokenizer.from_pretrained(T5,revision=cfg['pins'][T5])
+        rejected = select_automatic(pool,standard,targets,tokenizer)
+        provenance = {key(kit,d):provenance[key(kit,d)] for kit,ds in pool.items() for d in ds}
+        print('Automatic caption selection. No human approval is inferred.')
     write(folder/'kit_caption_pool.json',pool)
     write(folder/'provenance.json',provenance)
     mapping,lines = assemble(targets,pool)
     report(root,groups,refs,ledger,entries,pool,lines)
     pending = [rid for rid,e in entries.items() if e['required'] and not e['approved']]
     missing = sorted(set(kits)-standard.keys())
-    write(root/'reports/review.json',dict(pending=pending,missing_standards=missing,
+    write(root/'reports/review.json',dict(mode='automatic' if automatic else 'manual',
+          overflow_rejections=rejected,pending=pending,missing_standards=missing,
           empty_pools=[kit for kit in kits if not pool[kit]]))
-    if args.through=='review' or pending or missing:
+    if automatic and missing:
+        raise ValueError(f'No usable caption for {missing}. Inspect reports/review.json and supply corrections.')
+    if args.through=='review' or (pending and not automatic) or missing:
         print('Review captions/reviewed.json. See reports/review.json, then run captions --review-only --resume.')
         return
     write(folder/'standard_descriptions.json',standard)

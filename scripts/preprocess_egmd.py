@@ -19,8 +19,11 @@ def main():
     from tap2drum.captions import STAGES
     p.add_argument('--through',choices=STAGES,default='candidates',help='last caption substage')
     p.add_argument('--review-only',action='store_true',help='import review without any model calls')
+    p.add_argument('--auto-select',action='store_true',help='select timbre descriptions automatically without human approval')
     p.add_argument('--dtype',choices=['float16','float32'])
     args = p.parse_args()
+    if args.auto_select and (args.stage!='captions' or args.review_only or args.through!='candidates'):
+        p.error('--auto-select requires the full captions stage')
     if args.train_rounds is not None and (args.stage!='plan' or not 1<=args.train_rounds<=16):
         p.error('--train-rounds applies only to plan and must be 1..16')
     if args.batch_size<1:
