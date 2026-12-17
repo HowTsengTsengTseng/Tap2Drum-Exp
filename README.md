@@ -1,6 +1,22 @@
-# Tap2Drum with MusicGen Small
+# Tap2Drum with Scaled TRIA
 
-This experiment pairs a rhythm extracted from one drum kit with audio tokens and a timbre caption from a target kit playing the same performance. The repository implements E-GMD preprocessing, cache validation, and online sampling. The MusicGen fine-tuning loop is still pending.
+The MusicGen fine-tuning plan has been replaced by a randomly initialized bidirectional masked Transformer. The default model has 104,401,408 trainable parameters. Only the offline DAC and standalone T5 encoders use pretrained weights. Generation uses the matching frozen DAC quantizer and decoder.
+
+```mermaid
+flowchart TD
+  A[Source A at target crop] --> H[32 kHz KL-NMF H]
+  H --> C[Time alignment and CNN]
+  B[Target B at 44.1 kHz] --> D[Frozen DAC]
+  D --> M[Masked hierarchy during training]
+  M --> G[14 bidirectional Transformer blocks]
+  C -->|Masked positions| G
+  T[Target caption] --> E[Frozen T5-base]
+  E -->|Projection and cross-attention| G
+  G --> O[Selected DAC head]
+  O -->|Nine completed levels| W[DAC quantizer and decoder]
+```
+
+Training samples one codebook per example. Coarser codes are visible, the current level uses full, random or contiguous masking (35%, 45%, 20%), and finer levels are excluded. Loss is FP32 masked cross-entropy averaged per example. Only H enters the rhythm CNN. The model drops that branch for 10% of training examples. Generation starts with empty codes and confirms high-confidence samples over 56 passes, eight per level for levels 0–4 and four for levels 5–8. No target tokens are needed for generation.
 
 ## Repository layout
 
@@ -12,8 +28,8 @@ This experiment pairs a rhythm extracted from one drum kit with audio tokens and
 | `scripts/` | Run the preprocessing stages through `preprocess_egmd.py` and the independent CPU worker pool through `extract_egmd_nmf.py`. |
 | `tap2drum/` | Reusable implementation. `common.py` handles audio and storage, `plan.py` builds pairs, `rhythm.py` computes NMF, `models.py` runs frozen models, and `validate.py` checks outputs. |
 | `test/` | Synthetic unit and integration tests plus an opt-in test for the real dataset. |
-| `train/` | Reserved for the fine-tuning loop and training entry points. |
-| `dataset.py` | Sample aligned features from validated caches and compute codebook delay indices. |
+| `train/` | Model, data loader, training, generation, metrics, checkpointing and validation. |
+| `dataset.py` | Sample aligned features from validated caches. |
 | `utils.py` | Empty placeholder for future shared utilities. |
 | `pyproject.toml` | Python requirements, CPU dependencies, and the optional GPU dependency group. |
 
@@ -38,9 +54,15 @@ The default plan keeps all pairable training targets from the selected kits. Eac
 
 Both genre (when available) and kit name appear in 50% of samples. If genre is missing, two templates can share a text ID. Keep both template probabilities. The sampler first selects a performance uniformly, then a target uniformly within that performance.
 
-Validation and test use the official splits and separate seeded draws. Each split gets up to 256 distinct targets with one cross-kit source each. Selection prioritizes unused performance/start windows, then less frequent performances, then less frequent target kits. Up to 64 validation pairs are flagged for generation. Every held-out pair uses the same reviewed timbre-only description for its target kit. No held-out audio is analyzed for captions.
+Validation and test use the official splits and separate seeded draws. Each split gets up to 256 distinct targets with one cross-kit source each. Selection prioritizes unused performance/start windows, then less frequent performances, then less frequent target kits. Training builds a separate kit-balanced generation subset of 32 pairs from the validation manifest. Every held-out pair uses the same reviewed timbre-only description for its target kit. No held-out audio is analyzed for captions.
 
 ## Run preprocessing
+
+### DAC checkpoint
+
+Use the plain state dictionary from [TRIA](https://github.com/interactiveaudiolab/tria) at `pretrained/tokenizer/dac/dac_44.1kHz_7.7kbps.pt` inside the TRIA repository. The SHA-256 must be `9ffa16e9cd52d67dadef026823403481930942f3fead32f44b75c4b60627246a`. This repository includes the compatible tokenizer network under `tap2drum/tria_dac/` with the TRIA and Descript licenses. Weights are external. Set `DAC_CHECKPOINT` to the file, use `codec --dac-checkpoint PATH`, or place it in this project's `pretrained/` directory. Local discovery also checks sibling `NMF_tests/{tria,tria_nmf_test}` repositories. On another machine set `codec.checkpoint_path` in the training YAML if the original path is unavailable.
+
+The target crop begins at the nearest original sample to the planned 32 kHz start time. Read B directly, fold to mono, resample to 44,100 Hz, normalize to −16 dB RMS as in TRIA and zero-pad on the right to a multiple of 512. The original unpadded implementation drops the last partial frame. Padding gives 862 frames for 10 s and 517 for 6 s. Trim decoded output to 441,000 or 264,600 samples. DAC frame centers use (512t + 255.5) / 44100 seconds from the strided convolution geometry. The centered STFT uses 640t / 32000. Interpolate H by these timestamps with endpoint clamping.
 
 ### 1. Install dependencies and inspect the dataset
 
@@ -163,7 +185,20 @@ The frozen `google-t5/t5-base` encoder embeds globally deduplicated strings, inc
 
 ### Cache migration and reports
 
-Run `plan --resume` once after upgrading, using the same seed, kit CSV, data and output roots. Compatible scans, crops, source pairs, KL-NMF features, codec tokens and T5 states remain reusable. Regenerate the references, natural-language answers, review, pools, candidate mappings and reports. Incompatible response and review files are archived locally. Rerun text with `--resume` to embed only missing strings, then validate. Changes to caption probabilities require refreshing the plan and mappings but do not require re-encoding unchanged text.
+For an existing reviewed kit-pool plan, keep the original seed, roots, kit CSV and any reduced-plan options. The following migration reuses compatible scans, crops, pairs, KL-NMF shards, reviewed strings and caption pools. It skips Qwen inference. EnCodec caches are incompatible. The old T5 cache lacks input token IDs for equivalence checks, so v2 regenerates token states and stores IDs with masks. The checkpoint, implementation digest and audio settings are recorded under `codec/metadata.json`. Old shards can stay on disk.
+
+```bash
+uv sync --python 3.11 --extra gpu
+source .venv/bin/activate
+export DAC_CHECKPOINT=/path/to/dac_44.1kHz_7.7kbps.pt
+python scripts/preprocess_egmd.py plan --resume
+python scripts/extract_egmd_nmf.py --resume
+python scripts/preprocess_egmd.py codec --resume
+python scripts/preprocess_egmd.py text --resume
+python scripts/preprocess_egmd.py validate
+```
+
+If the review signature or candidate mapping has changed, run `python scripts/preprocess_egmd.py captions --review-only --resume` before text extraction. For a fresh dataset follow the full steps above.
 
 Under `captions/`, inspect `references.jsonl`, `raw.jsonl`, `cleaned.jsonl`, `review_samples.jsonl`, `reviewed.json`, `kit_caption_pool.json`, `provenance.json`, `standard_descriptions.json` and `candidates.json`. The last file contains one mapping per (target kit, genre). Each training manifest row points to its mapping by `caption_group`. Within the mapping, the text ID offset is four times the zero-based pool index plus the template index in the table above. Held-out rows store a single fixed timbre-only ID.
 
@@ -180,7 +215,7 @@ All paths below are relative to `data/processed/egmd_peak10_v1/` unless you over
 | `manifests/` | Parquet tables for recordings, targets, training sources, NMF jobs, and fixed validation/test pairs. |
 | `captions/` | Raw Qwen answers and the human-reviewed kit descriptions. |
 | `nmf/` | Rhythm activations keyed by source recording and aligned crop start. |
-| `codec/` | Undelayed MusicGen EnCodec tokens for each scheduled target. |
+| `codec/` | Nine discrete DAC codebooks for each scheduled target. |
 | `text/` | Unique caption strings, token states, and attention masks. |
 | `reports/` | Inventory, counts, exclusions, alignment checks, timings, failures, reconstructions, and validation results. |
 | `READY.json` or `SMOKE.json` | Validation result for a normal or smoke plan, respectively. Check `train_rounds` to identify a reduced training plan. |
@@ -190,11 +225,10 @@ Feature arrays use checksummed NumPy shards with JSON indexes. After input, code
 ## Load a training example
 
 ```python
-from dataset import TrainingCache, delay_indices
+from dataset import TrainingCache
 
 cache = TrainingCache("data/processed/egmd_peak10_v1", seed=42)
 sample = cache.sample()
-indices, valid = delay_indices(sample["codes"].shape[-1])
 print(sample["caption"])
 print(sample["h"].shape, sample["codes"].shape, sample["states"].shape)
 print(cache.stats)
@@ -205,16 +239,48 @@ Use a distinct seed for each worker. The sampler tracks template, caption, and t
 | Feature | Shape | Representation |
 | --- | --- | --- |
 | Rhythm H | `[3, 500]` | float32, ordered by spectral centroid |
-| Target codes | `[4, 500]` | int16 on disk, int64 when loaded |
+| Target codes | `[9, 862]` | int16 on disk, int64 when loaded |
 | T5 states | `[L, 768]` | float32 or float16, batch padding trimmed at load time |
 | Attention mask | `[L]` | Valid text tokens |
+| Audio validity | `[862]` | Boolean, one per valid DAC frame |
 
-For codebook k at prediction position s, the frame index is `t = s - k`. A ten-second example has 503 prediction positions and 2,000 valid labels. The trainer must handle BOS, masking, text projection, and rhythm injection. For six-second AVP clips, use `tap2drum.rhythm.rhythm(x, seconds=6)` for 300 frames and 303 prediction positions.
+## Training and validation
+
+Run from the repository root. Edit `configs/scaled_tria.yaml` to set paths and validation options **before** starting a run. Use the GPU extra for ADTOF and preprocessing. The synthetic command runs on CPU with a reduced model and needs no dataset or pretrained weights.
+
+```bash
+uv run --extra gpu python -m train.train --inspect-model
+uv run --extra gpu python -m train.train --smoke-test synthetic
+uv run --extra gpu python -m train.train --check-data
+uv run --extra gpu python -m train.train --smoke-test real
+uv run --extra gpu python -m train.train --config configs/scaled_tria.yaml --session-hours 23.5
+# Continue in the next allocation, or replace latest with a trusted step checkpoint.
+uv run --extra gpu python -m train.train --resume latest --session-hours 23.5
+uv run --extra gpu python -m train.validation --config configs/scaled_tria.yaml --checkpoint outputs/scaled_tria_nmf_k3_kl/best/model.pt
+```
+
+Use `--processed-root data/processed/egmd_smoke` with the real smoke command for a separate SMOKE plan. It tests two effective batches, all heads, fixed CE and one full generation. Smoke outputs are isolated under `smoke/`. Production requires READY. Standalone validation supports `--ce-only`. Only load trusted checkpoints because full resume state includes Python and NumPy objects.
+
+### Validation policy
+
+The experiment stores immutable validation pairs, masks, codebooks, timbre-only IDs and seeds in `validation_pairs.json`. Every 2,000 updates it measures mixed-mask CE and first-codebook full-mask CE on up to 256 E-GMD validation pairs. Generation uses two examples per kit every 10,000 updates and at the final step. Test and AVP do not participate.
+
+To enable F1 selection, set `validation.transcriber` to a local `adtof_frame_rnn.onnx` from `thebluescreen/adtof-drums-onnx`. The CPU ONNX adapter follows the prior TRIA evaluation with mono 44.1 kHz audio, 10 ms frames and kick/snare/hi-hat thresholds of 0.22/0.24/0.22. It records the file digest, settings and a real-recording check on one validation clip per kit. The configurable reliability floor defaults to 0.30 F1 for **each** class. This is a project heuristic. Missing configuration or a failed score check selects mixed CE before optimization. An invalid configured path raises an error.
+
+For F1, match MIDI note-ons within the crop to predictions one-to-one within ±30 ms per clip and class. Kick uses pitches 35/36, snare 37/38/40 and hi-hat 42/44/46. Sum counts across clips first, use zero for undefined ratios, then average the three F1 scores. Only complete generations qualify. Ties in either selection mode favor lower full-mask CE and then the earlier step. Generation still runs and saves WAV files in CE mode.
+
+### Runtime and recovery
+
+- Use BF16 on CUDA, AdamW and 48 examples per optimizer step. Measure memory in real smoke first. For OOM, try `--micro-batch 8` or `--micro-batch 6` instead of 12, or enable `training.gradient_checkpointing`. Accumulation adjusts to 6 or 8. Keep the resolved settings consistent when resuming.
+- The 48-hour training allocation reserves 40 hours for optimization, five for validation and three for overhead. Update 500 locks the schedule using updates 101–500 and the elapsed optimization time. It selects 150k, 120k, 100k or a lower multiple of 1,000. Warm-up lasts 5,000 updates, followed by cosine decay. A four-clip generation benchmark and timed CE pass choose 32 clips every 10k, 16 every 10k or 16 every 20k. If none fit, inspect the budget diagnostic before continuing.
+- Adjust `--session-hours` to remaining workstation quota. The trainer tracks elapsed wall time across sessions and allows two minutes for shutdown. SIGINT/SIGTERM request a boundary save. External hard kills and unexpectedly slow I/O can lose progress since the last checkpoint. Each sample depends on its global index and seed, so worker prefetch does not change the resumed sequence.
+- `outputs/scaled_tria_nmf_k3_kl/` contains config, calibration and protocol JSON, training and validation JSONL, generated WAVs in `samples/`, two latest atomic step checkpoints and `best/model.pt` with metrics. Use a new output directory for changed validation inputs. For missing shards rerun the affected extraction with `--resume`, then validate before training.
 
 ## Tests
 
 ```bash
-python -m unittest discover -v
+uv run pytest -q
+# Set DAC_CHECKPOINT for the optional real codec test.
 EGMD_REAL=./data/e-gmd-v1.0.0 python -m unittest test.test_pipeline.Pipeline.test_real
 ```
 

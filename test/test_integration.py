@@ -16,7 +16,7 @@ import soundfile as sf
 import yaml
 
 from dataset import TrainingCache
-from tap2drum.common import Cache, L, SR, MUSIC, QWEN, key, read, write
+from tap2drum.common import Cache, L, SR, DAC_ID, QWEN, key, read, write
 from tap2drum.models import gpu, caption_table, fingerprint, T5
 from scripts.extract_egmd_nmf import run
 from tap2drum.plan import FIELDS,inventory,plan
@@ -73,11 +73,13 @@ class Integration(unittest.TestCase):
             with patch('tap2drum.plan.scan',side_effect=AssertionError('unexpected scan')):
                 plan(args)
             cfg = yaml.safe_load((root/'config.yaml').read_text())
-            cfg['pins'] = {MUSIC:'a'*40,QWEN:'b'*40,T5:'c'*40}
+            cfg['pins'] = {DAC_ID:'a'*64,QWEN:'b'*40,T5:'c'*40}
             cfg['gpu_dependencies'] = {}
+            cfg['dac_metadata'] = dict(checkpoint_sha256='a'*64)
+            write(root/'codec/metadata.json',cfg['dac_metadata'])
             fp = cfg['fingerprints']
             for stage in ('codec','text'):
-                fp[stage] = fingerprint(cfg,stage,cfg['pins'][T5 if stage=='text' else MUSIC])
+                fp[stage] = fingerprint(cfg,stage,cfg['pins'][T5 if stage=='text' else DAC_ID])
             write(root/'config.yaml',yaml.safe_dump(cfg))
             ts = load(root,'targets')
             self.assertEqual(len(ts),80)
@@ -122,14 +124,14 @@ class Integration(unittest.TestCase):
                     self.assertNotIn(t['kit_name'],t['caption'])
                     self.assertEqual(len(t['text_ids']),1)
             def encode(args,lines,sha,cache):
-                cache.put([dict(key=k,caption=s,mask=[1]) for k,s in lines.items()],
+                cache.put([dict(key=k,caption=s,mask=[1],ids=[1]) for k,s in lines.items()],
                           np.ones((len(lines),1,768),dtype=args.dtype))
             args.stage = 'text'
             with patch('tap2drum.models.text',encode):
                 gpu(args)
             self.assertEqual(read(root/'reports/caption_diversity.json')['text']['unique'],len(lines))
-            Cache(root,'codec',fp['codec']).put([dict(key=t['codec']) for t in ts],
-                                               np.zeros((len(ts),4,500),dtype='int16'))
+            Cache(root,'codec',fp['codec']).put([dict(key=t['codec'],start=t['start'],sha256=t['sha256'],samples=441000) for t in ts],
+                                               np.zeros((len(ts),9,862),dtype='int16'))
             jobs = load(root,'nmf_jobs')
             expected = {p['h'] for name in ('train_sources','validation','test')
                         for p in load(root,name)}
@@ -148,7 +150,7 @@ class Integration(unittest.TestCase):
             folder = root/'reports/reconstructions'/fp['codec']
             folder.mkdir(parents=True)
             for t in [t for t in ts if t['split']=='train'][:10]:
-                sf.write(folder/(t['codec']+'.wav'),x,SR)
+                sf.write(folder/(t['codec']+'.wav'),np.ones(441000),44100)
             with self.assertRaises(FileNotFoundError):
                 with patch('tap2drum.validate.sf.read',side_effect=FileNotFoundError):
                     validate(args)
@@ -164,6 +166,24 @@ class Integration(unittest.TestCase):
                 item = data.sample()
                 t = next(t for t in ts if t['target']==item['target'])
                 self.assertTrue(item['caption'].endswith(pool[t['kit_name']][0]))
+            from train.data import Data,collate
+            from train.smoke import tiny
+            from tap2drum.common import ROOT
+            training = tiny(yaml.safe_load((ROOT/'configs/scaled_tria.yaml').read_text()))
+            training['data']['processed_root'] = str(root)
+            dataset = Data(training,d/'run',smoke=True)
+            self.assertEqual(dataset[19]['mask'],dataset[19]['mask'])
+            self.assertEqual(dataset[19]['caption_id'],dataset[19]['caption_id'])
+            sample = dataset[19]
+            target = dataset.cache.rows[sample['target']]
+            job = next(j for j in jobs if j['source']==sample['source'] and j['start']==sample['start'])
+            self.assertEqual(job['start'],target['start'])
+            self.assertIn(sample['caption_id'],groups[target['caption_group']]['text_ids'])
+            self.assertEqual(collate([sample])['codes'].shape,(1,9,862))
+            val = dataset.pairs['generation']
+            self.assertEqual(len({p['target_kit'] for p in val}),16)
+            with patch.object(dataset.cache.caches['codec'],'get',side_effect=AssertionError('target leak')):
+                self.assertNotIn('codes',dataset.validation(val[0],with_codes=False))
             stats = read(root/'reports/caption_diversity.json')
             self.assertEqual(stats['total_calls'],48)
             self.assertEqual(stats['kits']['kit1']['duplicate_responses'],2)
@@ -183,7 +203,7 @@ class Integration(unittest.TestCase):
             fresh = config(args)
             for name in ('codec','text','nmf'):
                 self.assertEqual(fresh['fingerprints'][name],fp[name])
-            self.assertEqual(fingerprint(fresh,'codec',fresh['pins'][MUSIC]),fp['codec'])
+            self.assertEqual(fingerprint(fresh,'codec',fresh['pins'][DAC_ID]),fp['codec'])
             self.assertEqual([(t['target'],t['start']) for t in ts],
                              [(t['target'],t['start']) for t in load(root,'targets')])
             args.stage = 'captions'

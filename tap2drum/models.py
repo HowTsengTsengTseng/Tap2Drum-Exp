@@ -6,8 +6,7 @@ import soundfile as sf
 import soxr
 import yaml
 
-from .common import (Cache, L, MUSIC, QWEN, SR, atomic, crop, key,
-                     load_record, read, table, versions, write)
+from .common import (Cache, DAC_ID, QWEN, SR, atomic, key, read, table, versions, write)
 
 from .captions import PROMPT, captions, caption_table
 from .common import ROOT, T5, config, stage_lock
@@ -35,29 +34,20 @@ def qwen(device, sha):
 
 
 def checked_codes(a):
-    if (a.ndim!=4 or a.shape[0]!=1 or a.shape[2:]!=(4,500) or a.dtype.kind not in 'iu'
-            or a.min()<0 or a.max()>=2048):
-        raise ValueError('invalid EnCodec chunks, codes or dimensions')
-    return a[0].astype(np.int16)
+    if (a.ndim!=3 or a.shape[1:]!=(9,862) or a.dtype.kind not in 'iu'
+            or a.min()<0 or a.max()>=1024):
+        raise ValueError('invalid DAC codes or dimensions')
+    return a.astype(np.int16)
 
 
 def roundtrip(x):
-    if x.shape!=(L,) or not np.isfinite(x).all() or not x.any():
+    if x.shape!=(441000,) or not np.isfinite(x).all() or not x.any():
         raise ValueError('bad reconstruction')
 
 
-def audio_encoder(sha,device):
-    from transformers import MusicgenForConditionalGeneration
-    model = MusicgenForConditionalGeneration.from_pretrained(MUSIC,revision=sha)
-    ac = model.audio_encoder
-    c = ac.config
-    if (c.sampling_rate,c.audio_channels,c.frame_rate,c.codebook_size,
-        model.config.decoder.num_codebooks,c.normalize)!=(SR,1,50,2048,4,False):
-        raise ValueError('unexpected MusicGen codec')
-    return ac.eval().requires_grad_(False).to(device)
-
-
-def codec(args,targets,sha,cache):
+def codec(args,targets,info,cache):
+    from .codec import load_dac, target_audio, encode, decode, RATE
+    write(args.output_root/'codec/metadata.json',info)
     import torch
     pending = [t for t in targets if t['codec'] not in cache.index]
     examples = [t for t in targets if t['split']=='train'][:10]
@@ -66,14 +56,13 @@ def codec(args,targets,sha,cache):
     buffered, arrays = [], []
     with torch.inference_mode():
         for i in range(0,len(pending),args.batch_size):
-            model = model or audio_encoder(sha,args.device)
+            model = model or load_dac(info,args.device)
             group = pending[i:i+args.batch_size]
-            batch = np.stack([crop(load_record(args.data_root,t),t['start']) for t in group])
-            enc = model.encode(torch.from_numpy(batch[:,None]).to(args.device))
-            if any(s is not None for s in enc.audio_scales):
-                raise ValueError('unexpected codec scale')
-            codes = checked_codes(enc.audio_codes.cpu().numpy())
-            buffered.extend(dict(key=t['codec'],scale=None) for t in group)
+            batch = np.stack([target_audio(args.data_root,t) for t in group])
+            enc = encode(model,torch.from_numpy(batch[:,None]).to(args.device))
+            codes = checked_codes(enc.cpu().numpy())
+            buffered.extend(dict(key=t['codec'],start=t['start'],sha256=t['sha256'],
+                                 samples=441000) for t in group)
             arrays.extend(codes)
             if len(buffered)>=128 or i+len(group)==len(pending):
                 cache.put(buffered,arrays)
@@ -86,16 +75,16 @@ def codec(args,targets,sha,cache):
                 try:
                     x,rate = sf.read(path)
                     roundtrip(x)
-                    if rate==SR:
+                    if rate==RATE:
                         continue
                 except (ValueError,sf.LibsndfileError):
                     pass
-            model = model or audio_encoder(sha,args.device)
+            model = model or load_dac(info,args.device)
             codes = torch.from_numpy(cache.get(t['codec'])[0]).long().to(args.device)
-            y = model.decode(codes[None,None],[None]).audio_values[0,0].cpu().numpy()
+            y = decode(model,codes[None])[0,0].cpu().numpy()
             roundtrip(y)
             with atomic(path) as tmp:
-                sf.write(tmp,y,SR,format='WAV',subtype='FLOAT')
+                sf.write(tmp,y,RATE,format='WAV',subtype='FLOAT')
 
 
 def text(args,lines,sha,cache):
@@ -119,14 +108,16 @@ def text(args,lines,sha,cache):
             batch = tokenizer([lines[k] for k in keys],return_tensors='pt',padding=True,truncation=False).to(args.device)
             states = model(**batch).last_hidden_state.float().cpu().numpy().astype(args.dtype,copy=False)
             masks = batch.attention_mask.cpu().tolist()
-            cache.put([dict(key=k,caption=lines[k],mask=m[:sum(m)]) for k,m in zip(keys,masks)],states)
+            ids = batch.input_ids.cpu().tolist()
+            cache.put([dict(key=k,caption=lines[k],mask=m[:sum(m)],ids=tokens[:sum(m)])
+                       for k,m,tokens in zip(keys,masks,ids)],states)
 
 
 
 def fingerprint(cfg,stage,sha):
     if stage=='codec':
-        return key(cfg.get('codec_origin','codec-v1'),stage,sha,cfg['gpu_dependencies'])
-    return key(T5,sha,'token-states-v1',cfg.get('text_dtype',cfg['text']['dtype']))
+        return key(DAC_ID,sha,cfg['codec'],{k:v for k,v in cfg['dac_metadata'].items() if k!='path'},cfg['gpu_dependencies'])
+    return key(T5,sha,'token-states-v2',cfg.get('text_dtype',cfg['text']['dtype']))
 
 
 def gpu(args):
@@ -141,11 +132,15 @@ def run_stage(args):
         load_dotenv(ROOT/'.env',override=False)
     root,stage = args.output_root,args.stage
     targets = table(root,'targets')
-    name = {'captions':QWEN,'text':T5,'codec':MUSIC}[stage]
+    name = {'captions':QWEN,'text':T5,'codec':DAC_ID}[stage]
     pins = cfg.setdefault('pins',{})
     sha = args.revision or pins.get(name)
     offline = stage=='captions' and args.through=='references'
-    if not offline:
+    if stage=='codec':
+        from .codec import metadata
+        info = cfg['dac_metadata'] = metadata(args.dac_checkpoint)
+        sha = pins[name] = info['checkpoint_sha256']
+    elif not offline:
         if not sha:
             if args.review_only:
                 raise ValueError('No saved annotation revision')
@@ -155,7 +150,7 @@ def run_stage(args):
             raise ValueError('Supply a full HF commit SHA')
         pins[name] = sha
     if stage=='codec':
-        cfg['gpu_dependencies'] = versions('torch transformers sentencepiece tokenizers')
+        cfg['gpu_dependencies'] = versions('torch soxr soundfile')
     if stage=='text':
         args.dtype = cfg['text_dtype'] = args.dtype or cfg['text']['dtype']
     fp = cfg['fingerprints']
@@ -173,7 +168,7 @@ def run_stage(args):
             stamp = fingerprint(cfg,stage,sha)
             cache = Cache(root,stage,stamp,args.resume)
             if stage=='codec':
-                codec(args,targets,sha,cache)
+                codec(args,targets,info,cache)
             else:
                 lines = caption_table(root,cfg,targets)
                 text(args,lines,sha,cache)

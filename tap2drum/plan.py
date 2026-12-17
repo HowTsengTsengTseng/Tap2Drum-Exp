@@ -10,7 +10,7 @@ import numpy as np
 import soundfile as sf
 import yaml
 
-from .common import (defaults, nmf_revision, STFT, NMF_OPTIONS, TEMPLATES, L, SR, SPLITS, MUSIC, QWEN, ROOT, audio, digest,
+from .common import (defaults, nmf_revision, STFT, NMF_OPTIONS, TEMPLATES, L, SR, SPLITS, DAC_ID, QWEN, ROOT, audio, digest,
                      key, manifest_hashes, peak_start, read, revision, save_table,
                      versions, write)
 
@@ -224,7 +224,7 @@ def heldout(pool, split, seed, limit=256):
         pair = rng.choice([p for p in sources if not p['self_pair']])
         chosen.append(dict(pair,performance=t['performance'],target_kit=t['kit_name'],
                            generation_seed=rng.randrange(2**31), caption_id='',
-                           generate=split=='validation' and len(chosen)<64))
+                           generate=split=='validation' and len(chosen)<32))
     return chosen
 
 
@@ -362,7 +362,7 @@ def plan(args):
             scheduled_h=n,codec=len(tids),scheduled_seconds=10*len(tids),
             scheduled_performances=len({valid[i][0]['performance'] for i in tids}),
             repeated_windows=len(tids)-len({(valid[i][0]['performance'],valid[i][0]['start']) for i in tids}),
-            bytes_h_codec=6000*n+4000*len(tids),examples=scheduled[:3],
+            bytes_h_codec=6000*n+15516*len(tids),examples=scheduled[:3],
             by_kit={k:dict(Counter(r['reason'] or r['status'] for r in v))
                     for k,v in grouped(candidates,'kit_name').items()},
             exclusions=Counter(r['reason'] for r in candidates if r['reason']))
@@ -380,26 +380,29 @@ def plan(args):
         audio=dict(rate=SR,samples=L,channels=1,resampler='soxr HQ',step=1,min_onsets=3),
         stft=STFT,
         nmf=NMF_OPTIONS,
-        training=dict(frames=500,predictions=503,labels=2000,cross=.8,templates=[settings['caption']['template_probabilities'][k] for k in TEMPLATES]),
-        models=dict(music=MUSIC,qwen=QWEN),manifests=manifest_hashes(root),
+        training=dict(rhythm_frames=500,cross=.8,templates=[settings['caption']['template_probabilities'][k] for k in TEMPLATES]),
+        models=dict(codec=DAC_ID,qwen=QWEN),manifests=manifest_hashes(root),
         alignment=checks['passed'],fingerprints=dict(nmf=nrev))
     cfg.update(train_rounds=rounds, valid_plan=checks['passed'] and all(v['codec']>0 for v in report.values()),
-               selection=dict(short='exclude',tie='earliest',heldout=256,generation=64),
+               selection=dict(short='exclude',tie='earliest',heldout=256,generation=32),
                **settings,
-               codec=dict(codebooks=4,frames=500,vocab=2048),
+               codec=dict(codebooks=9,frames=862,vocab=1024,rate=44100,hop=512),
                inventory_hash=key(scanned))
     cfg['plan'] = key({k:v for k,v in cfg.items() if k not in ('manifests','fingerprints')})
     if args.resume:
-        for field in ('pins','gpu_dependencies','codec_origin','text_dtype'):
+        for field in ('pins','gpu_dependencies','dac_metadata','text_dtype'):
             if field in old:
                 cfg[field] = old[field]
-        # The previous codec keyed each crop by audio hash and interval.
+        if 'pins' in cfg:
+            cfg['pins'] = {k:v for k,v in cfg['pins'].items() if k in (QWEN,DAC_ID,cfg['text']['model'])}
         if 'codec' in old.get('fingerprints',{}) and old.get('codec')==cfg['codec']:
-            cfg['codec_origin'] = old.get('codec_origin','codec-v1' if old.get('nmf',{}).get('solver')=='mu' else old['plan'])
             cfg['fingerprints']['codec'] = old['fingerprints']['codec']
         if old.get('text')==cfg['text'] and 'text' in old.get('fingerprints',{}):
-            cfg['fingerprints']['text'] = old['fingerprints']['text']
-        if old.get('plan')==cfg['plan'] and 'captions' in old['fingerprints']:
+            from .models import fingerprint
+            sha = cfg.get('pins',{}).get(cfg['text']['model'])
+            if sha and old['fingerprints']['text']==fingerprint(cfg,'text',sha):
+                cfg['fingerprints']['text'] = old['fingerprints']['text']
+        if old.get('caption')==cfg['caption'] and 'captions' in old['fingerprints']:
             cfg['fingerprints']['captions'] = old['fingerprints']['captions']
     write(root/'config.yaml',yaml.safe_dump(cfg))
     if not cfg['valid_plan']:

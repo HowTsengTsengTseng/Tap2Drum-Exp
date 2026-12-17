@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SR = 32000
 L = SR * 10
 SPLITS = ('train', 'validation', 'test')
-MUSIC = 'facebook/musicgen-small'
+DAC_ID = 'tria/dac-44khz-7.7kbps'
 QWEN = 'Qwen/Qwen2-Audio-7B-Instruct'
 
 
@@ -103,7 +103,7 @@ def config(args):
     if not cfg.get('valid_plan'):
         raise ValueError('Invalid plan. Inspect counts and alignment.')
     stable = {k:v for k,v in cfg.items() if k not in
-              ('plan','pins','manifests','fingerprints','gpu_dependencies','codec_origin','text_dtype')}
+              ('plan','pins','manifests','fingerprints','gpu_dependencies','dac_metadata','text_dtype')}
     if key(stable) != cfg['plan'] or cfg['fingerprints']['nmf'] != nmf_revision():
         raise ValueError('Plan configuration changed. Re-run plan.')
     return cfg

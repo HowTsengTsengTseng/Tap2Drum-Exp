@@ -7,3 +7,4 @@ data/
 runs/
 checkpoints/
 .pytest_cache/
+outputs/

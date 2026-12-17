@@ -1,17 +1,17 @@
 [project]
 name = "tap2drum"
 version = "0.1.0"
-description = "Peak-aligned E-GMD conditioning for MusicGen Small"
+description = "Scaled TRIA drum generation"
 requires-python = ">=3.11,<3.14"
 dependencies = [
     "numpy>=1.26,<3", "scipy>=1.13", "scikit-learn>=1.5",
     "soxr==1.0.0", "soundfile>=0.12", "mido==1.3.3",
-    "pyarrow>=18", "pyyaml>=6", "python-dotenv>=1",
+    "torch>=2.7", "pytest>=8", "pyarrow>=18", "pyyaml>=6", "python-dotenv>=1",
 ]
 
 [project.optional-dependencies]
 gpu = [
-    "torch>=2.7", "transformers==4.51.3", "accelerate>=1",
+    "onnxruntime>=1.20", "transformers==4.51.3", "accelerate>=1",
     "librosa>=0.10.2", "sentencepiece", "protobuf",
 ]
 

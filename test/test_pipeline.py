@@ -12,7 +12,7 @@ import mido
 import numpy as np
 import soundfile as sf
 
-from dataset import draw,delay_indices
+from dataset import draw
 from tap2drum.common import L,SR,Cache,atomic,audio,digest,peak_start,key,read
 from tap2drum.models import (PROMPT,checked_codes,
                               roundtrip)
@@ -120,20 +120,16 @@ class Pipeline(unittest.TestCase):
         np.testing.assert_allclose(h,other,atol=1e-5)
 
     def test_codec(self):
-        codes = np.zeros((1,2,4,500),dtype=np.int64)
+        codes = np.zeros((2,9,862),dtype=np.int64)
         self.assertEqual(checked_codes(codes).dtype,np.int16)
-        codes[0,0,0,0] = 2048
+        codes[0,0,0] = 1024
         with self.assertRaises(ValueError):
             checked_codes(codes)
-        roundtrip(np.ones(L))
+        roundtrip(np.ones(441000))
         with self.assertRaises(ValueError):
-            roundtrip(np.ones(L-1))
-        for n in (300,500):
-            t,mask = delay_indices(n)
-            self.assertEqual(mask.sum(),4*n)
-            self.assertEqual(t[3,-1],n-1)
-            for i in range(4):
-                np.testing.assert_equal(t[i,mask[i]],np.arange(n))
+            roundtrip(np.ones(441000-1))
+        with self.assertRaises(ValueError):
+            checked_codes(np.zeros((1,4,500),dtype=np.int16))
 
     def test_cache(self):
         with self.assertRaises(RuntimeError):

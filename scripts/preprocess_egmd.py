@@ -14,6 +14,7 @@ def main():
     p.add_argument('--train-rounds',type=int,help='explicit reduced plan, targets per performance')
     p.add_argument('--device',default='cuda')
     p.add_argument('--batch-size',type=int,default=8)
+    p.add_argument('--dac-checkpoint',type=project_path)
     p.add_argument('--revision',help='full HF model + processor commit SHA')
     from tap2drum.captions import STAGES
     p.add_argument('--through',choices=STAGES,default='candidates',help='last caption substage')

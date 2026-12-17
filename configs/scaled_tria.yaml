@@ -1,0 +1,135 @@
+experiment:
+  name: scaled_tria_nmf_k3_kl
+  seed: 42
+  output_dir: ./outputs/scaled_tria_nmf_k3_kl
+
+data:
+  root: ./data/e-gmd-v1.0.0
+  processed_root: ./data/processed/egmd_peak10_v1
+
+  duration: 10.0
+  num_kits: 16
+  cross_kit_probability: 0.8
+
+  num_workers: 4
+  pin_memory: true
+  persistent_workers: true
+
+codec:
+  backend: tria_dac
+  checkpoint_path: null
+  channels: 1
+  sample_rate: 44100
+  num_codebooks: 9
+  codebook_size: 1024
+  hop_length: 512
+  frozen: true
+
+text:
+  model: google-t5/t5-base
+  embedding_dim: 768
+  max_length: 64
+  frozen: true
+
+  template_probabilities:
+    genre_kit_timbre: 0.30
+    kit_timbre: 0.20
+    genre_timbre: 0.20
+    timbre_only: 0.30
+
+rhythm:
+  type: kl_nmf
+  n_components: 3
+  sample_rate: 32000
+  hop_length: 640
+  input_channels: 3
+  conv_channels: [64, 128, 128]
+  kernel_sizes: [5, 5, 3]
+  dropout: 0.1
+  condition_dropout: 0.1
+
+model:
+  d_model: 640
+  num_layers: 14
+  num_heads: 10
+  head_dim: 64
+  ffn_dim: 2560
+
+  dropout: 0.1
+  activation: gelu
+  norm: layernorm
+  pre_norm: true
+
+  causal: false
+  positional_encoding: rope
+  cross_attention_every: 1
+
+  shared_mask_embedding: true
+  tie_input_output_embeddings: false
+
+masking:
+  full_mask_probability: 0.35
+  random_mask_probability: 0.45
+  span_mask_probability: 0.20
+
+  span_min_ratio: 0.50
+  span_max_ratio: 0.75
+
+training:
+  device: cuda
+  precision: bf16
+  gradient_checkpointing: false
+  session_hours: 23.5
+
+  micro_batch_size: 12
+  gradient_accumulation_steps: 4
+  effective_batch_size: 48
+
+  target_updates: 120000
+  max_updates: 150000
+  calibration_updates: 500
+
+  optimizer: adamw
+  learning_rate: 0.0003
+  min_learning_rate: 0.00003
+  betas: [0.9, 0.95]
+  eps: 0.00000001
+  weight_decay: 0.01
+
+  warmup_updates: 5000
+  lr_schedule: cosine
+  gradient_clip_norm: 1.0
+
+  log_interval: 100
+  checkpoint_interval: 2000
+
+validation:
+  ce_interval: 2000
+  generation_interval: 10000
+
+  ce_num_pairs: 256
+  generation_num_pairs: 32
+
+  onset_tolerance_ms: 30
+  seed: 42
+  transcriber: null
+  verification_min_f1: 0.3
+
+generation:
+  iterations: [8, 8, 8, 8, 8, 4, 4, 4, 4]
+  temperature: 1.0
+  mask_schedule: cosine
+  guidance: false
+
+budget:
+  total_gpu_hours: 48
+  optimization_hours: 40
+  validation_hours: 5
+  overhead_hours: 3
+
+checkpoint:
+  keep_last: 2
+  save_best: true
+  save_optimizer: true
+  save_rng_state: true
+
