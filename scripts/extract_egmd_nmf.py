@@ -10,18 +10,28 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from tap2drum.common import Cache, config, parser, table, write
+from tap2drum.common import stage_lock, Cache, config, parser, table, write
 from tap2drum.rhythm import process
 
 
 def run(args):
     root = args.output_root
+    with stage_lock(root,'nmf'):
+        extract(args,root)
+
+
+def extract(args,root):
     cfg = config(args)
     cache = Cache(root,'nmf',cfg['fingerprints']['nmf'],args.resume)
     jobs = table(root,'nmf_jobs')
     pending = [j for j in jobs if j['h'] not in cache.index]
     total = len(pending)
     if not total:
+        if not args.benchmark and not (root/'reports/nmf_diagnostics.json').exists():
+            write(root/'reports/nmf_diagnostics.json',dict(planned=len(jobs),cached=len(jobs),
+                  done=0,remaining_seconds=0,failed={},invalid=0,
+                  silent=sum(cache.index[j['h']][2]['zero'] for j in jobs),
+                  convergence_warnings=sum(cache.index[j['h']][2]['convergence_warning'] for j in jobs)))
         print('All H entries verified.')
         return
     (root/'READY.json').unlink(missing_ok=True)
@@ -46,7 +56,7 @@ def run(args):
                     rows.append(dict(key=k,**info))
                     arrays.append(h)
                     done += 1
-                    warnings += bool(info['warnings'])
+                    warnings += info['convergence_warning']
                 if len(rows)>=128:
                     cache.put(rows,arrays)
                     rows,arrays = [],[]
@@ -54,11 +64,17 @@ def run(args):
     if rows:
         cache.put(rows,arrays)
     elapsed = time.monotonic()-started
-    stats = dict(done=done,seconds=elapsed,clips_per_second=done/elapsed,
+    stats = dict(planned=len(jobs),cached=len(jobs)-total,
+        silent=sum(cache.index[j['h']][2]['zero'] for j in jobs if j['h'] in cache.index),
+        total_convergence_warnings=sum(cache.index[j['h']][2]['convergence_warning']
+                                       for j in jobs if j['h'] in cache.index),
+        invalid=sum(msg=='invalid NMF' for msg in failed.values()),
+        convergence_warnings=warnings,done=done,seconds=elapsed,clips_per_second=done/elapsed,
         warning_rate=warnings/max(1,done),failed=failed,workers=workers,
         remaining_seconds=(total-done)*elapsed/done if done else None)
     print(stats)
     write(root/'reports'/('benchmark.json' if args.benchmark else 'nmf.json'),stats)
+    write(root/'reports'/('nmf_benchmark.json' if args.benchmark else 'nmf_diagnostics.json'),stats)
     if failed:
         raise RuntimeError('Failed NMF jobs. See reports.')
 

@@ -7,7 +7,7 @@ import yaml
 
 from .common import (Cache, L, MUSIC, QWEN, SR, SPLITS, config, digest, key,
                      manifest_hashes, read, save_table, table, write)
-from .models import caption_table, checked_codes, roundtrip
+from .models import fingerprint, T5, caption_table, checked_codes, roundtrip
 
 
 def check(condition, message):
@@ -22,9 +22,9 @@ def validate(args):
     cfg = config(args)
     check(cfg['alignment'],'alignment unresolved')
     fp = cfg['fingerprints']
-    for stage in ('captions','codec','text'):
-        sha = cfg['pins'][QWEN if stage=='captions' else MUSIC]
-        check(fp[stage]==key(cfg['plan'],stage,sha,cfg['gpu_dependencies']),f'stale {stage}')
+    for stage in ('codec','text'):
+        sha = cfg['pins'][T5 if stage=='text' else MUSIC]
+        check(fp[stage]==fingerprint(cfg,stage,sha),f'stale {stage}')
     caches = {s:Cache(root,s,fp[s]) for s in ('nmf','codec','text')}
     records = table(root,'recordings')
     rec = {r['recording']:r for r in records}
@@ -65,6 +65,7 @@ def validate(args):
     check(seen==set(hs),'orphan H jobs')
     warnings = 0
     for j in jobs:
+        check(j['fingerprint']==key(fp['nmf'],j['h']),'stale H job')
         h,m = caches['nmf'].get(j['h'])
         check(h.shape==(3,500) and h.dtype==np.float32 and np.isfinite(h).all()
               and h.min()>=0 and not m['zero'],'invalid H '+j['h'])
@@ -82,7 +83,8 @@ def validate(args):
         roundtrip(x)
     for k,line in lines.items():
         states,m = caches['text'].get(k)
-        check(m['caption']==line and states.shape==(64,768) and states.dtype==np.float32
+        check(m['caption']==line and states.ndim==2 and states.shape[1]==768
+              and len(m['mask'])<=len(states)<=64 and states.dtype==np.dtype(cfg.get('text_dtype',cfg['text']['dtype']))
               and np.isfinite(states).all() and 0<len(m['mask'])<=64 and all(m['mask']),
               'invalid text '+k)
     outputs.update(targets=targets,nmf_jobs=jobs)
@@ -93,8 +95,10 @@ def validate(args):
     result = dict(manifests=cfg['manifests'],fingerprints=fp,smoke=cfg['smoke'],train_rounds=cfg['train_rounds'],
                   targets=len(targets),h=len(jobs),texts=len(lines),warnings=warnings,
                   shapes=dict(h=[3,500],codes=[4,500],text=['L',768]),
-                  reviewed=digest(root/'captions/reviewed.json'),
+                  candidates=digest(root/'captions/candidates.json'),
+                  template_weights=cfg['training']['templates'],reviewed=digest(root/'captions/reviewed.json'),
                   completed=datetime.now(timezone.utc).isoformat())
+    write(root/'reports/preprocessing_validation.json',result)
     write(root/'reports/validation.json',result)
     write(root/('SMOKE.json' if cfg['smoke'] else 'READY.json'),result)
     print('Validated',len(targets),'targets,',len(jobs),'H entries,',len(lines),'captions')

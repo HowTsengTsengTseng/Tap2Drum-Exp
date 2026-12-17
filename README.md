@@ -27,17 +27,18 @@ The default plan keeps all pairable training targets from the selected kits. Eac
 
 1. Choose a training performance uniformly, then one of its eligible target recordings uniformly.
 2. With probability 0.8, choose a different valid source kit uniformly. Otherwise, use the target itself.
-3. Choose one of the target kit's three approved descriptions uniformly, then draw a caption template.
+3. Draw one description uniformly from the target kit's shared pool, then sample a template independently.
 
-| Template | Probability | Example using illustrative metadata |
+| Template ID | Probability | Example |
 | --- | ---: | --- |
-| Full | 50% | Solo funk drums, Studio kit. A dry kick sits under bright hats. |
-| Genre and description | 30% | Solo funk drums. A dry kick sits under bright hats. |
-| Description only | 20% | Solo drums. A dry kick sits under bright hats. |
+| genre_kit_timbre | 30% | Solo funk drums on the Studio kit. A deep kick and bright hi-hats. |
+| kit_timbre | 20% | Solo drums on the Studio kit. A deep kick and bright hi-hats. |
+| genre_timbre | 20% | Solo funk drums. A deep kick and bright hi-hats. |
+| timbre_only | 30% | A deep kick and bright hi-hats. |
 
-For a target with a genre label, 80% of training captions include it. This probability is independent of the 80% cross-kit rate. If all renderings of a performance share a genre, its genre's expected sampling share equals its share of eligible performances. A performance with more eligible kits gets no extra weight.
+Both genre (when available) and kit name appear in 50% of samples. If genre is missing, two templates can share a text ID. Keep both template probabilities. The sampler first selects a performance uniformly, then a target uniformly within that performance.
 
-Validation and test use the official splits and separate seeded draws. Each split gets up to 256 distinct targets with one cross-kit source each. Selection prioritizes unused performance/start windows, then less frequent performances, then less frequent target kits. Up to 64 validation pairs are flagged for generation. Held-out pairs always use the canonical full target caption.
+Validation and test use the official splits and separate seeded draws. Each split gets up to 256 distinct targets with one cross-kit source each. Selection prioritizes unused performance/start windows, then less frequent performances, then less frequent target kits. Up to 64 validation pairs are flagged for generation. Every held-out pair uses the same reviewed timbre-only description for its target kit. No held-out audio is analyzed for captions.
 
 ## Run preprocessing
 
@@ -51,7 +52,7 @@ source .venv/bin/activate
 python scripts/preprocess_egmd.py inventory
 ```
 
-The scripts do not download E-GMD. The planner prefers `e-gmd-v1.0.0.csv` and otherwise searches for one CSV with the following columns.
+If the dataset and selected kit CSV already exist, skip inventory and audition. Use the existing CSV unchanged. For a fresh setup, place the WAVs, MIDI files and metadata in `data/e-gmd-v1.0.0/`. The scripts do not download E-GMD. The planner prefers `e-gmd-v1.0.0.csv` and otherwise searches for one CSV with the following columns.
 
 ```csv
 id,drummer,session,style,split,kit_name,midi_filename,audio_filename
@@ -105,38 +106,68 @@ python scripts/extract_egmd_nmf.py --workers 8 --benchmark 100 --resume
 python scripts/extract_egmd_nmf.py --workers 8 --resume
 ```
 
-The benchmark saves up to 100 pending results. Check `reports/benchmark.json` for throughput and estimated remaining time. The full run reuses verified results. Each shard index records convergence warnings, iteration counts, and reconstruction errors.
+Run the following in a second terminal with the same environment while NMF runs, after planning finishes.
+
+```bash
+uv run --extra gpu python scripts/preprocess_egmd.py captions --device cuda --resume
+```
+
+KL-NMF uses scikit-learn with three components, `init=nndsvda`, `solver=mu`, `beta_loss=kullback-leibler`, 500 iterations, tolerance 0.0001 and random state 42. The centered Hann STFT uses 2048 samples, hop 640 and zero padding. Drop the endpoint frame and divide the linear magnitude by its global maximum plus 1e-8. Compensate W column sums in H, sort by ascending spectral centroid (empty last), divide H by its global 99th percentile with a maximum fallback, clip to [0,2] and apply log1p(10x). A silent waveform returns zeros in the shared helper. Planning excludes silent crops.
+
+The benchmark saves up to 100 pending results. Check `reports/benchmark.json` for throughput and estimated remaining time. The full run reuses verified results. See `reports/nmf_benchmark.json` and `reports/nmf_diagnostics.json` for actual job counts, throughput, remaining seconds, failures and warnings. Per-clip times include a share of WAV decoding. A convergence warning alone retains a valid result. Each shard index records convergence warnings, iteration counts, and reconstruction errors.
 
 If time is limited, run plan with `--train-rounds 1 --output-root data/reduced` to retain one seeded target per training performance and its complete set of sources. Use that separate output root for all later stages.
 
 Once the plan is frozen, NMF can run alongside the GPU stages. Run GPU stages sequentially. Avoid concurrent writers for the same stage and wait for all extraction jobs to finish before validation.
 
-### 4. Generate and review kit descriptions
+### 4. Generate and review captions
+
+Set `HF_TOKEN` in the environment or a local `.env` if needed. The first online run resolves model and processor commits. For offline runs, cache the weights first, set `HF_HUB_OFFLINE=1`, and use a pinned config or pass `--revision` with the full commit SHA for each model. Model stages share a writer lock. Run them sequentially.
 
 ```bash
-python scripts/preprocess_egmd.py captions --device cuda --resume
-python scripts/preprocess_egmd.py codec --device cuda --batch-size 8 --resume
+uv run --extra gpu python scripts/preprocess_egmd.py captions --device cuda --resume
+uv run --extra gpu python scripts/preprocess_egmd.py codec --device cuda --resume
 ```
 
-The first model run resolves a Hugging Face commit and stores it in `config.yaml`. To pin a revision explicitly, use `--revision` with a full 40-character commit SHA. Use the same MusicGen revision for codec and text.
+If captions already ran alongside NMF, go directly to review. To stop early, use `--through references`, `--through annotate`, `--through review` or `--through candidates` (default). Reference selection works on CPU without model access. The codec command can be skipped when compatible tokens and reconstruction examples are already present.
 
-Qwen2-Audio-7B-Instruct processes three training clips per kit. It favors shared performances with kick, snare, and hi-hat activity. Review the raw answers in `captions/raw.jsonl` and edit `captions/reviewed.json` for each kit.
+#### Reference selection and description pools
 
-1. Match each reference ID to `target` in `manifests/targets.parquet`. Listen to ten seconds from `start` at 32 kHz after downmixing and resampling.
-2. Keep attributes supported by at least two clips. List their target IDs in `supported_by`.
-3. Enter three distinct, equivalent English descriptions in `phrases`. Use plain ASCII, omit kit names, and put the canonical phrasing first.
-4. Fill in `reviewer` and set `approved` to `true`. Check generic or contradictory answers by ear.
+The caption stage uses the existing maximum-energy ten-second training crops. The planner records whether each crop contains kick (35, 36), snare (37, 38, 40) and hi-hat (42, 44, 46) MIDI notes. With seed 42 the script shuffles distinct performances for each kit in stable input order. It takes up to 32, preferring complete sets and filling any remaining slots from other eligible performances. See `reports/references.json` for shortages. The audition IDs in the kit CSV serve a separate purpose.
 
-The codec stage can run while review is pending. Listen to the ten decoded training examples in `reports/reconstructions/<fingerprint>/`. The automated checks cover length, finite samples, and non-silence.
+Qwen2-Audio-7B-Instruct receives only the target crop and the prompt in `tap2drum/captions.py`. It returns a single English sentence using greedy decoding with at most 160 new tokens. Each inference is reserved in `captions/raw.jsonl` before generation. Keep this ledger across runs. The budget is 512 primary calls and 128 retries, 640 total per output root. Interrupted calls count. Rejected or duplicate sentences can trigger retries on other eligible performances. Completed calls are reused.
+
+Cleaning normalizes whitespace, quoting and terminal punctuation. The filter rejects generic, malformed, repetitive and unrelated responses and common rhythm, genre and brand claims. It allows partial descriptions. Duplicate detection compares cleaned sentences case-insensitively within each kit. Every training target of a kit shares its entire pool, even when a specific drum is absent from that target. Each pool holds 1–32 descriptions. Each target can access up to 128 combinations.
+
+#### Manual review
+
+1. Inspect `reports/review.json` for pending IDs and empty pools. The script samples four unique accepted sentences per kit, or all if fewer are available. Listen to the clips listed in `captions/review_samples.jsonl`. Paths are relative to the E-GMD root. Start and end are sample indices in the 32 kHz mono recording, with the end excluded.
+2. In `captions/reviewed.json`, edit the corresponding reference IDs under `entries`. Set `"approved": true` after listening. Keep `"correction": null` to accept the cleaned sentence, enter a replacement sentence to correct it, or use an empty string to discard it. An empty pool can be repaired by correcting a rejected response after listening. Leave fingerprints unchanged.
+3. Set `"standard": true` on one approved sentence per kit to select it for validation and test. By default the first approved, usable sentence in reference order becomes the standard. Empty pools, missing standards and pending required reviews block finalization.
+4. Import the edits without model inference and check the review report again.
+
+```bash
+uv run --extra gpu python scripts/preprocess_egmd.py captions --review-only --resume
+```
+
+Inspect ten codec reconstructions under `reports/reconstructions/<fingerprint>/`. Compatible existing codec shards are reusable. Validation still checks codec coverage.
 
 ### 5. Encode text and validate
 
 ```bash
-python scripts/preprocess_egmd.py text --device cuda --resume
-python scripts/preprocess_egmd.py validate
+uv run --extra gpu python scripts/preprocess_egmd.py text --device cuda --batch-size 8 --dtype float32 --resume
+uv run --extra gpu python scripts/preprocess_egmd.py validate
 ```
 
-Text extraction requires approved descriptions. If a caption exceeds 64 tokens, inspect `reports/overflow.json`, shorten and review the description, then rerun text. The frozen T5 encoder keeps token-level states. Empty diagnostic prompts retain the tokenizer's EOS token.
+The frozen `google-t5/t5-base` encoder embeds globally deduplicated strings, including the 16 standard descriptions used for held-out pairs. Token states retain their attention masks. Batches are sorted by length and padded to the longest sequence in each batch. Use `--dtype float16` for smaller shards. Captions over 64 tokens are reported in `reports/overflow.json` and block extraction until corrected. There is no silent truncation.
+
+### Cache migration and reports
+
+Run `plan --resume` once after upgrading, using the same seed, kit CSV, data and output roots. Compatible scans, crops, source pairs, KL-NMF features, codec tokens and T5 states remain reusable. Regenerate the references, natural-language answers, review, pools, candidate mappings and reports. Incompatible response and review files are archived locally. Rerun text with `--resume` to embed only missing strings, then validate. Changes to caption probabilities require refreshing the plan and mappings but do not require re-encoding unchanged text.
+
+Under `captions/`, inspect `references.jsonl`, `raw.jsonl`, `cleaned.jsonl`, `review_samples.jsonl`, `reviewed.json`, `kit_caption_pool.json`, `provenance.json`, `standard_descriptions.json` and `candidates.json`. The last file contains one mapping per (target kit, genre). Each training manifest row points to its mapping by `caption_group`. Within the mapping, the text ID offset is four times the zero-based pool index plus the template index in the table above. Held-out rows store a single fixed timbre-only ID.
+
+`reports/caption_diversity.json` reports calls, rejections, duplicates, review corrections, pool sizes and candidate counts per kit. Duplicate rate is one minus the unique valid fraction before manual edits. Expected reuse is training targets divided by final pool size for one pass over the manifest. For example, 819 targets and 32 sentences yield about 25.6 uses per sentence. Empty pools are reported separately. Lexical uniqueness does not guarantee distinct meanings. The text stage adds the number of reachable T5 embeddings and cache bytes. Check `reports/preprocessing_validation.json` after validation.
 
 ## Generated files
 
@@ -154,7 +185,7 @@ All paths below are relative to `data/processed/egmd_peak10_v1/` unless you over
 | `reports/` | Inventory, counts, exclusions, alignment checks, timings, failures, reconstructions, and validation results. |
 | `READY.json` or `SMOKE.json` | Validation result for a normal or smoke plan, respectively. Check `train_rounds` to identify a reduced training plan. |
 
-Feature arrays use checksummed NumPy shards with JSON indexes. After input, code, or dependency changes, rerun plan with `--resume` and repeat the relevant stages. After editing reviewed captions, rerun text and validate.
+Feature arrays use checksummed NumPy shards with JSON indexes. After input, code, or dependency changes, rerun plan with `--resume` and repeat the relevant stages. After edits, rerun captions with `--review-only --resume`, then text and validate.
 
 ## Load a training example
 
@@ -175,7 +206,7 @@ Use a distinct seed for each worker. The sampler tracks template, caption, and t
 | --- | --- | --- |
 | Rhythm H | `[3, 500]` | float32, ordered by spectral centroid |
 | Target codes | `[4, 500]` | int16 on disk, int64 when loaded |
-| T5 states | `[L, 768]` | float32, padded to 64 on disk and trimmed at load time |
+| T5 states | `[L, 768]` | float32 or float16, batch padding trimmed at load time |
 | Attention mask | `[L]` | Valid text tokens |
 
 For codebook k at prediction position s, the frame index is `t = s - k`. A ten-second example has 503 prediction positions and 2,000 valid labels. The trainer must handle BOS, masking, text projection, and rhythm injection. For six-second AVP clips, use `tap2drum.rhythm.rhythm(x, seconds=6)` for 300 frames and 303 prediction positions.
@@ -199,6 +230,7 @@ python scripts/extract_egmd_nmf.py --output-root "$out" --resume
 python scripts/preprocess_egmd.py captions --output-root "$out" --resume
 python scripts/preprocess_egmd.py codec --output-root "$out" --resume
 # Review and approve the descriptions under "$out/captions/" before continuing.
+python scripts/preprocess_egmd.py captions --review-only --output-root "$out" --resume
 python scripts/preprocess_egmd.py text --output-root "$out" --resume
 python scripts/preprocess_egmd.py validate --output-root "$out"
 ```

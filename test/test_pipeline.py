@@ -14,7 +14,7 @@ import soundfile as sf
 
 from dataset import draw,delay_indices
 from tap2drum.common import L,SR,Cache,atomic,audio,digest,peak_start,key,read
-from tap2drum.models import (PROMPT,checked_codes,descriptions,strings,references,
+from tap2drum.models import (PROMPT,checked_codes,
                               roundtrip)
 from tap2drum.plan import FIELDS,records,window,scan,pairs,heldout,inventory,plan
 from tap2drum.rhythm import magnitude,rhythm,process
@@ -96,23 +96,9 @@ class Pipeline(unittest.TestCase):
         rng = random.Random(42)
         choices = [draw(rng,[dict(self_pair=True),dict(self_pair=False)]) for _ in range(30000)]
         self.assertAlmostEqual(sum(p['self_pair'] for p,i in choices)/len(choices),.2,delta=.01)
-        counts = Counter(i%3 for p,i in choices)
-        for i,p in enumerate([.5,.3,.2]):
+        counts = Counter(i%4 for p,i in choices)
+        for i,p in enumerate([.3,.2,.2,.3]):
             self.assertAlmostEqual(counts[i]/len(choices),p,delta=.01)
-
-    def test_descriptions(self):
-        self.assertEqual(PROMPT,'Describe only the drum sounds in this clip. In one short English sentence describe the kick attack and weight, snare resonance, cymbal brightness and room decay. Omit tempo, rhythm, genre, brand and model numbers. Skip any attribute you cannot hear.')
-        entry = dict(approved=False,reviewer='me',phrases=['Bright\nhats!','Clear hats','Crisp hats'])
-        with self.assertRaises(ValueError):
-            descriptions(entry)
-        entry['approved'] = True
-        t = dict(genre='',kit_name='B kit')
-        lines = strings(t,descriptions(entry))
-        self.assertEqual(lines[0],'Solo drums, B kit. Bright hats.')
-        self.assertEqual(lines[-1],'')
-        refs,_ = references([dict(t,split=s,active=True,target=str(i),performance=str(i),onsets=5)
-                             for i,s in enumerate(['test','train','train','train'])],['B kit'])
-        self.assertTrue(all(r['split']=='train' for r in refs['B kit']))
 
     def test_nmf(self):
         x = np.random.default_rng(123).normal(size=L).astype('float32')

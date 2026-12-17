@@ -19,10 +19,14 @@ MUSIC = 'facebook/musicgen-small'
 QWEN = 'Qwen/Qwen2-Audio-7B-Instruct'
 
 
+def project_path(value):
+    return ROOT / Path(value).expanduser()
+
+
 def parser():
     p = argparse.ArgumentParser()
-    p.add_argument('--data-root', type=Path, default=ROOT/'data/e-gmd-v1.0.0')
-    p.add_argument('--output-root', type=Path, default=ROOT/'data/processed/egmd_peak10_v1')
+    p.add_argument('--data-root', type=project_path, default=ROOT/'data/e-gmd-v1.0.0')
+    p.add_argument('--output-root', type=project_path, default=ROOT/'data/processed/egmd_peak10_v1')
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--resume', action='store_true')
     return p
@@ -48,7 +52,7 @@ def versions(names):
 
 
 def revision():
-    return key([(p.name, digest(p)) for p in sorted((ROOT/'tap2drum').glob('*.py')) + sorted((ROOT/'scripts').glob('*.py'))],
+    return key([(p.name, digest(p)) for p in [ROOT/'tap2drum/plan.py', ROOT/'tap2drum/common.py']],
                versions('numpy scipy soxr soundfile mido scikit-learn pyarrow'))
 
 
@@ -99,8 +103,8 @@ def config(args):
     if not cfg.get('valid_plan'):
         raise ValueError('Invalid plan. Inspect counts and alignment.')
     stable = {k:v for k,v in cfg.items() if k not in
-              ('plan','pins','manifests','fingerprints','gpu_dependencies')}
-    if key(stable) != cfg['plan'] or cfg['fingerprints']['nmf'] != key(cfg['revision'],'nmf'):
+              ('plan','pins','manifests','fingerprints','gpu_dependencies','codec_origin','text_dtype')}
+    if key(stable) != cfg['plan'] or cfg['fingerprints']['nmf'] != nmf_revision():
         raise ValueError('Plan configuration changed. Re-run plan.')
     return cfg
 
@@ -178,3 +182,43 @@ class Cache:
     def get(self, k):
         path, i, meta = self.index[k]
         return np.load(path, mmap_mode='r')[i].copy(), meta
+
+
+T5 = 'google-t5/t5-base'
+TEMPLATES = ('genre_kit_timbre','kit_timbre','genre_timbre','timbre_only')
+NMF_OPTIONS = dict(n_components=3, init='nndsvda', solver='mu',
+                   beta_loss='kullback-leibler', max_iter=500, tol=1e-4, random_state=42)
+STFT = dict(n_fft=2048, win_length=2048, hop=640, center=True, padding='constant', window='hann')
+
+
+def nmf_revision():
+    return key(SR,L,STFT,'global-max-v1',NMF_OPTIONS,'centroid-p99-v1',
+               versions('numpy scipy scikit-learn'), digest(ROOT/'tap2drum/rhythm.py'))
+
+
+def defaults():
+    settings = yaml.safe_load((ROOT/'configs/preprocessing.yaml').read_text())
+    c = settings['caption']
+    weights = c['template_probabilities']
+    if not (1 <= c['references_per_kit'] <= 32 and c['selection_strategy']=='random'
+            and isinstance(c['prefer_complete_drum_set'],bool)
+            and 0 <= c['max_primary_calls'] <= min(512,c['max_total_calls'])
+            and c['max_total_calls']<=640 and c['model']==QWEN
+            and c['max_new_tokens']==160 and c['do_sample'] is False
+            and 1 <= c['manual_review_per_kit'] <= 4
+            and set(weights)==set(TEMPLATES) and min(weights.values())>=0
+            and abs(sum(weights.values())-1)<1e-8
+            and settings['text']['dtype'] in ('float32','float16')
+            and settings['text']['model']==T5 and settings['text']['max_length']==64
+            and settings['text']['deduplicate'] and settings['text']['pooling']=='none'):
+        raise ValueError('Invalid preprocessing settings')
+    return settings
+
+
+@contextmanager
+def stage_lock(root, name):
+    import fcntl
+    root.mkdir(parents=True,exist_ok=True)
+    with (root/f'.{name}.lock').open('a') as f:
+        fcntl.flock(f,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield

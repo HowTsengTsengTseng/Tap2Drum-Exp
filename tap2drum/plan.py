@@ -10,7 +10,7 @@ import numpy as np
 import soundfile as sf
 import yaml
 
-from .common import (L, SR, SPLITS, MUSIC, QWEN, ROOT, audio, digest,
+from .common import (defaults, nmf_revision, STFT, NMF_OPTIONS, TEMPLATES, L, SR, SPLITS, MUSIC, QWEN, ROOT, audio, digest,
                      key, manifest_hashes, peak_start, read, revision, save_table,
                      versions, write)
 
@@ -279,7 +279,9 @@ def plan(args):
             raise ValueError('Never mix smoke and full plans')
     (root/'READY.json').unlink(missing_ok=True)
     (root/'SMOKE.json').unlink(missing_ok=True)
+    settings = defaults()
     rev = revision()
+    nrev = nmf_revision()
     rng = random.Random(args.seed)
     scanned = []
     for split in SPLITS:
@@ -296,6 +298,16 @@ def plan(args):
                     stamp.append(digest(path) if path.is_file() else None)
             token = key(rev,group,stamp)
             file = root/'.scan'/f'{token}.json'
+            if args.resume and not file.exists() and old.get('revision') and old.get('audio',{}).get('rate')==SR:
+                previous = key(old['revision'],group,stamp)
+                legacy = root/'.scan'/f'{previous}.json'
+                if legacy.exists():
+                    try:
+                        entry = read(legacy)
+                        if entry['checksum']==key(previous,entry['rows']):
+                            write(file,dict(rows=entry['rows'],checksum=key(token,entry['rows'])))
+                    except (ValueError,KeyError):
+                        pass
             if args.resume and file.exists():
                 try:
                     cached = read(file)
@@ -339,7 +351,7 @@ def plan(args):
         targets.extend(valid[i][0] for i in tids)
         for p in scheduled:
             jobs[p['h']] = dict(h=p['h'],source=p['source'],start=p['start'],
-                                end=p['end'],fingerprint=key(rev,p['h']),status='planned')
+                                end=p['end'],fingerprint=key(nrev,p['h']),status='planned')
         starts = {p:sorted({r['start'] for r in v if r['status']=='pairable'})
                   for p,v in grouped(candidates,'performance').items()}
         n = len({p['h'] for p in scheduled})
@@ -366,22 +378,29 @@ def plan(args):
     cfg = dict(seed=args.seed, smoke=args.smoke, revision=rev, kits=selected,
         dependencies=versions('numpy scipy soundfile soxr mido scikit-learn pyarrow'),
         audio=dict(rate=SR,samples=L,channels=1,resampler='soxr HQ',step=1,min_onsets=3),
-        stft=dict(n_fft=2048,hop=640,center=True,padding='constant',window='hann'),
-        nmf=dict(k=3,init='nndsvda',solver='cd',max_iter=500,tol=1e-4,random_state=42),
-        training=dict(frames=500,predictions=503,labels=2000,cross=.8,templates=[.5,.3,.2]),
+        stft=STFT,
+        nmf=NMF_OPTIONS,
+        training=dict(frames=500,predictions=503,labels=2000,cross=.8,templates=[settings['caption']['template_probabilities'][k] for k in TEMPLATES]),
         models=dict(music=MUSIC,qwen=QWEN),manifests=manifest_hashes(root),
-        alignment=checks['passed'],fingerprints=dict(nmf=key(rev,'nmf')))
+        alignment=checks['passed'],fingerprints=dict(nmf=nrev))
     cfg.update(train_rounds=rounds, valid_plan=checks['passed'] and all(v['codec']>0 for v in report.values()),
                selection=dict(short='exclude',tie='earliest',heldout=256,generation=64),
-               text=dict(max_tokens=64,truncation=False,padding='max_length'),
-               caption=dict(references=3,max_new_tokens=80,do_sample=False),
+               **settings,
                codec=dict(codebooks=4,frames=500,vocab=2048),
                inventory_hash=key(scanned))
     cfg['plan'] = key({k:v for k,v in cfg.items() if k not in ('manifests','fingerprints')})
-    if args.resume and old.get('plan')==cfg['plan']:
-        for field in ('pins','gpu_dependencies','fingerprints'):
+    if args.resume:
+        for field in ('pins','gpu_dependencies','codec_origin','text_dtype'):
             if field in old:
                 cfg[field] = old[field]
+        # The previous codec keyed each crop by audio hash and interval.
+        if 'codec' in old.get('fingerprints',{}) and old.get('codec')==cfg['codec']:
+            cfg['codec_origin'] = old.get('codec_origin','codec-v1' if old.get('nmf',{}).get('solver')=='mu' else old['plan'])
+            cfg['fingerprints']['codec'] = old['fingerprints']['codec']
+        if old.get('text')==cfg['text'] and 'text' in old.get('fingerprints',{}):
+            cfg['fingerprints']['text'] = old['fingerprints']['text']
+        if old.get('plan')==cfg['plan'] and 'captions' in old['fingerprints']:
+            cfg['fingerprints']['captions'] = old['fingerprints']['captions']
     write(root/'config.yaml',yaml.safe_dump(cfg))
     if not cfg['valid_plan']:
         raise ValueError('Incomplete split or alignment. Inspect reports before proceeding.')

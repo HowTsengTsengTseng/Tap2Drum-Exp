@@ -1,0 +1,21 @@
+caption:
+  model: Qwen/Qwen2-Audio-7B-Instruct
+  references_per_kit: 32
+  selection_strategy: random
+  prefer_complete_drum_set: true
+  max_primary_calls: 512
+  max_total_calls: 640
+  max_new_tokens: 160
+  do_sample: false
+  manual_review_per_kit: 4
+  template_probabilities:
+    genre_kit_timbre: 0.30
+    kit_timbre: 0.20
+    genre_timbre: 0.20
+    timbre_only: 0.30
+text:
+  model: google-t5/t5-base
+  max_length: 64
+  deduplicate: true
+  pooling: none
+  dtype: float32
