@@ -1,3 +1,4 @@
+from functools import lru_cache
 import warnings
 import time
 from sklearn.exceptions import ConvergenceWarning
@@ -5,14 +6,28 @@ import numpy as np
 from scipy.signal import get_window
 from sklearn.decomposition import NMF
 
-from .common import SR, NMF_OPTIONS, crop, load_record
+from .common import SR, MEL, STFT, NMF_OPTIONS, crop, load_record
+
+
+@lru_cache(maxsize=1)
+def mel_basis():
+    """Cache the triangular filters and their actual center frequencies per worker."""
+    import librosa
+    filters = librosa.filters.mel(sr=SR, n_fft=STFT['n_fft'], dtype=np.float64, **MEL)
+    edges = librosa.mel_frequencies(n_mels=MEL['n_mels']+2, fmin=MEL['fmin'],
+                                   fmax=MEL['fmax'], htk=MEL['htk'])
+    return filters, edges[1:-1]
 
 
 def magnitude(x, seconds):
+    """Globally normalized Mel magnitude, with 50 frames per second."""
     if len(x) != seconds*SR:
         raise ValueError('unexpected crop length')
-    windows = np.lib.stride_tricks.sliding_window_view(np.pad(x,1024),2048)[::640][:-1]
-    v = abs(np.fft.rfft(windows*get_window('hann',2048),axis=1)).T
+    n = STFT['n_fft']
+    windows = np.lib.stride_tricks.sliding_window_view(np.pad(x,n//2),n)[::STFT['hop']][:-1]
+    linear = abs(np.fft.rfft(windows*get_window(STFT['window'],n),axis=1)).T
+    filters,_ = mel_basis()
+    v = filters @ linear
     return v/(v.max()+1e-8)
 
 
@@ -65,7 +80,8 @@ def compensate(w,h):
     h = h*a[:,None]
     w = w.copy()
     w /= np.maximum(a,1e-8)
-    centers = np.fft.rfftfreq(2048,1/SR) @ w
+    _,frequencies = mel_basis()
+    centers = frequencies @ w
     centers[a==0] = np.inf
     order = np.argsort(centers,kind='stable')
     return w[:,order],h[order],centers[order]

@@ -10,7 +10,7 @@ import numpy as np
 import soundfile as sf
 import yaml
 
-from .common import (defaults, nmf_revision, STFT, NMF_OPTIONS, TEMPLATES, L, SR, SPLITS, DAC_ID, QWEN, ROOT, audio, digest,
+from .common import (defaults, nmf_revision, MEL, STFT, NMF_OPTIONS, TEMPLATES, L, SR, SPLITS, DAC_ID, QWEN, ROOT, audio, digest,
                      key, manifest_hashes, peak_start, read, revision, save_table,
                      versions, write)
 
@@ -378,7 +378,7 @@ def plan(args):
     cfg = dict(seed=args.seed, smoke=args.smoke, revision=rev, kits=selected,
         dependencies=versions('numpy scipy soundfile soxr mido scikit-learn pyarrow'),
         audio=dict(rate=SR,samples=L,channels=1,resampler='soxr HQ',step=1,min_onsets=3),
-        stft=STFT,
+        stft=STFT, mel=dict(MEL,power=1.0),
         nmf=NMF_OPTIONS,
         training=dict(rhythm_frames=500,cross=.8,templates=[settings['caption']['template_probabilities'][k] for k in TEMPLATES]),
         models=dict(codec=DAC_ID,qwen=QWEN),manifests=manifest_hashes(root),

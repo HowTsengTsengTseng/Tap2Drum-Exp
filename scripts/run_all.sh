@@ -45,7 +45,12 @@ if [[ $manual == 1 && -f "$root/READY.json" && -f "$root/reports/review.json" ]]
     echo 'Automatic cache found. Use separate PROCESSED_ROOT and RUN_DIR for manual mode.' >&2
     exit 2
 fi
-if [[ ! -f "$root/READY.json" ]]; then
+if [[ ! -f "$root/READY.json" ]] || ! "$py" -c '
+import sys, json
+from tap2drum.common import nmf_revision
+with open(sys.argv[1]) as f:
+    sys.exit(json.load(f)["fingerprints"]["nmf"] != nmf_revision())
+' "$root/READY.json"; then
     preprocess inventory
     kits=configs/egmd_kits.csv
     if [[ ! -f "$kits" ]]; then

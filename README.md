@@ -4,7 +4,7 @@ The MusicGen fine-tuning plan has been replaced by a randomly initialized bidire
 
 ```mermaid
 flowchart TD
-  A[Source A at target crop] --> H[32 kHz KL-NMF H]
+  A[Source A at target crop] --> H[32 kHz 80-bin Mel KL-NMF H]
   H --> C[Time alignment and CNN]
   B[Target B at 44.1 kHz] --> D[Frozen DAC]
   D --> M[Masked hierarchy during training]
@@ -152,7 +152,9 @@ Run the following in a second terminal with the same environment while NMF runs,
 uv run --extra gpu python scripts/preprocess_egmd.py captions --device cuda --resume
 ```
 
-KL-NMF uses scikit-learn with three components, `init=nndsvda`, `solver=mu`, `beta_loss=kullback-leibler`, 500 iterations, tolerance 0.0001 and random state 42. The centered Hann STFT uses 2048 samples, hop 640 and zero padding. Drop the endpoint frame and divide the linear magnitude by its global maximum plus 1e-8. Compensate W column sums in H, sort by ascending spectral centroid (empty last), divide H by its global 99th percentile with a maximum fallback, clip to [0,2] and apply log1p(10x). A silent waveform returns zeros in the shared helper. Planning excludes silent crops.
+KL-NMF uses scikit-learn with three components, `init=nndsvda`, `solver=mu`, `beta_loss=kullback-leibler`, 500 iterations, tolerance 0.0001 and random state 42. The centered Hann STFT uses 2048 samples, hop 640 and zero padding. Drop the endpoint frame and project the STFT magnitude (power 1.0) through 80 area-normalized Slaney Mel filters spanning 0–16 kHz. Divide by the global maximum of the Mel magnitude plus 1e-8. KL-NMF operates on [80, 500] for 10 s or [80, 300] for 6 s, without log compression. Compensate W column sums in H, sort by ascending spectral centroid using Mel filter centers in Hz (empty last), divide H by its global 99th percentile with a maximum fallback, clip to [0,2] and apply log1p(10x). A silent waveform returns zeros in the shared helper. Planning excludes silent crops.
+
+After switching from linear bins to Mel, rerun plan with `--resume`, extract NMF and validate. The launcher checks the NMF fingerprint before reusing READY.json. Compatible DAC, caption and T5 caches can be reused. Use a fresh RUN_DIR for a new training experiment.
 
 The benchmark saves up to 100 pending results. Check `reports/benchmark.json` for throughput and estimated remaining time. The full run reuses verified results. See `reports/nmf_benchmark.json` and `reports/nmf_diagnostics.json` for actual job counts, throughput, remaining seconds, failures and warnings. Per-clip times include a share of WAV decoding. A convergence warning alone retains a valid result. Each shard index records convergence warnings, iteration counts, and reconstruction errors.
 

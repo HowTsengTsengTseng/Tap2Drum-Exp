@@ -122,12 +122,14 @@ Use specific acoustic adjectives and avoid generic descriptions.""")
         h,info = rhythm(np.zeros(L))
         self.assertTrue(info['zero'])
         self.assertFalse(h.any())
-        w = np.zeros((1025,3))
-        w[300,0],w[20,1] = 4,2
+        w = np.zeros((80,3))
+        w[60,0],w[20,1] = 4,2
         h = np.arange(15.).reshape(3,5)
         a,b,c = compensate(w,h)
         np.testing.assert_allclose(a@b,w@h)
         self.assertTrue(c[0]<c[1]<c[2]==np.inf)
+        import librosa
+        np.testing.assert_allclose(c[:2],librosa.mel_frequencies(n_mels=82,fmax=SR/2)[[21,61]])
         with patch('tap2drum.rhythm.NMF') as model:
             def fit(x):
                 warnings.warn('limit',ConvergenceWarning)

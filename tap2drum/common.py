@@ -188,12 +188,13 @@ T5 = 'google-t5/t5-base'
 TEMPLATES = ('genre_kit_timbre','kit_timbre','genre_timbre','timbre_only')
 NMF_OPTIONS = dict(n_components=3, init='nndsvda', solver='mu',
                    beta_loss='kullback-leibler', max_iter=500, tol=1e-4, random_state=42)
+MEL = dict(n_mels=80, fmin=0, fmax=SR//2, htk=False, norm='slaney')
 STFT = dict(n_fft=2048, win_length=2048, hop=640, center=True, padding='constant', window='hann')
 
 
 def nmf_revision():
-    return key(SR,L,STFT,'global-max-v1',NMF_OPTIONS,'centroid-p99-v1',
-               versions('numpy scipy scikit-learn'), digest(ROOT/'tap2drum/rhythm.py'))
+    return key(SR,L,STFT,MEL,'mel-magnitude-global-max-v1',NMF_OPTIONS,'centroid-p99-v1',
+               versions('numpy scipy scikit-learn librosa'), digest(ROOT/'tap2drum/rhythm.py'))
 
 
 def defaults():

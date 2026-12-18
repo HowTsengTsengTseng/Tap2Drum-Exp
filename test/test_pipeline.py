@@ -105,7 +105,13 @@ class Pipeline(unittest.TestCase):
         path = self.root/'test.wav'
         sf.write(path,x,SR,subtype='FLOAT')
         v = magnitude(x,10)
-        self.assertEqual(v.shape,(1025,500))
+        self.assertEqual(v.shape,(80,500))
+        self.assertEqual(magnitude(x[:6*SR],6).shape,(80,300))
+        import librosa
+        expected = librosa.feature.melspectrogram(
+            y=x.astype('float64'), sr=SR, n_fft=2048, hop_length=640, n_mels=80,
+            power=1.0, norm='slaney', htk=False, dtype=np.float64)[:,:-1]
+        np.testing.assert_allclose(v,expected/(expected.max()+1e-8),atol=1e-7)
         self.assertAlmostEqual(v.max(),1.)
         np.testing.assert_allclose(v,magnitude(2*x,10),atol=1e-7)
         self.assertEqual(rhythm(x[:6*SR],6)[0].shape,(3,300))
